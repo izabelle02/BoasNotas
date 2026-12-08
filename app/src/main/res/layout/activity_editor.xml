@@ -37,7 +37,7 @@
             android:layout_width="40dp"
             android:layout_height="40dp"
             android:contentDescription="Abrir outro caderno em nova aba"
-            android:src="@drawable/ic_add" />
+            android:src="@drawable/ic_tab_add" />
     </LinearLayout>
 
     <!-- Linha 1: voltar, título, desfazer/refazer, páginas, menu -->
@@ -80,11 +80,22 @@
             android:contentDescription="Refazer"
             android:src="@drawable/ic_redo" />
 
-        <ImageButton
+        <TextView
             android:id="@+id/btnAddPage"
-            style="@style/BarButton"
-            android:contentDescription="Nova página igual à atual"
-            android:src="@drawable/ic_page_add" />
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/chip_bg"
+            android:contentDescription="Nova página igual à atual, neste caderno"
+            android:drawableStart="@drawable/ic_page_add"
+            android:drawablePadding="4dp"
+            android:drawableTint="@color/icon"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="12dp"
+            android:text="Página"
+            android:textColor="@color/text"
+            android:textSize="15sp" />
 
         <TextView
             android:id="@+id/pageIndicator"
@@ -244,6 +255,20 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="Apagar" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/selCopy"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Copiar" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/selCut"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Recortar" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/selDuplicate"

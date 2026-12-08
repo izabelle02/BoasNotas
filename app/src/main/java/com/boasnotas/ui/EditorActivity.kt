@@ -167,11 +167,7 @@ class EditorActivity : AppCompatActivity(), NoteCanvasView.Listener {
         canvas.listener = this
 
         findViewById<View>(R.id.btnBack).setOnClickListener { finish() }
-        findViewById<View>(R.id.btnNewTab).setOnClickListener {
-            // volta para a estante; o caderno escolhido lá abre numa aba nova
-            Toast.makeText(this, "Escolha um caderno: ele abre numa nova aba", Toast.LENGTH_SHORT).show()
-            finish()
-        }
+        findViewById<View>(R.id.btnNewTab).setOnClickListener { pickNotebookForTab() }
         btnUndo.setOnClickListener { canvas.undo() }
         btnRedo.setOnClickListener { canvas.redo() }
         pageIndicator.setOnClickListener { showPages() }
@@ -183,6 +179,15 @@ class EditorActivity : AppCompatActivity(), NoteCanvasView.Listener {
 
         findViewById<View>(R.id.selDelete).setOnClickListener { canvas.deleteSelection() }
         findViewById<View>(R.id.selDuplicate).setOnClickListener { canvas.duplicateSelection() }
+        findViewById<View>(R.id.selCopy).setOnClickListener {
+            if (canvas.copySelection()) {
+                Toast.makeText(this, "Copiado. Com o laço, toque num lugar vazio da página para colar.", Toast.LENGTH_LONG).show()
+            }
+        }
+        findViewById<View>(R.id.selCut).setOnClickListener {
+            canvas.cutSelection()
+            Toast.makeText(this, "Recortado. Com o laço, toque num lugar vazio para colar.", Toast.LENGTH_SHORT).show()
+        }
         findViewById<View>(R.id.selColor).setOnClickListener { pickSelectionColor(it) }
         findViewById<View>(R.id.selDone).setOnClickListener { canvas.clearSelection() }
 
@@ -289,6 +294,25 @@ class EditorActivity : AppCompatActivity(), NoteCanvasView.Listener {
                 marginEnd = dpi(4)
             })
         }
+    }
+
+    /** O "+" das abas: escolher outro caderno para abrir numa aba nova (sem sair deste). */
+    private fun pickNotebookForTab() {
+        val all = store.list()
+        if (all.isEmpty()) return
+        val names = all.map { (if (it.id in tabs) "✓ " else "") + it.title }.toTypedArray()
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Abrir caderno em nova aba")
+            .setItems(names) { _, which ->
+                val id = all[which].id
+                if (id !in tabs) {
+                    tabs.add(id)
+                    settings.openTabs = tabs
+                }
+                openNotebook(id)
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
     }
 
     private fun closeTab(id: String) {
@@ -560,6 +584,29 @@ class EditorActivity : AppCompatActivity(), NoteCanvasView.Listener {
     }
 
     override fun onToolChangedByPen(tool: ToolKind) = refreshToolbar()
+
+    override fun onPasteRequest(pageIndex: Int, x: Float, y: Float, sx: Float, sy: Float) {
+        popup?.dismiss()
+        val btn = com.google.android.material.button.MaterialButton(this).apply {
+            text = "Colar"
+            setOnClickListener {
+                popup?.dismiss()
+                canvas.pasteAt(pageIndex, x, y)
+                refreshToolbar()
+            }
+        }
+        val pw = PopupWindow(btn, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true)
+        pw.isOutsideTouchable = true
+        pw.elevation = dp(6f)
+        val loc = IntArray(2)
+        canvas.getLocationOnScreen(loc)
+        pw.showAtLocation(canvas, Gravity.NO_GRAVITY, loc[0] + sx.toInt() - dpi(40), loc[1] + sy.toInt() - dpi(64))
+        popup = pw
+    }
+
+    override fun onPageAdded(index: Int) {
+        Toast.makeText(this, "Página ${index + 1} adicionada", Toast.LENGTH_SHORT).show()
+    }
 
     override fun onPenButtonHold(held: Boolean) = refreshToolbar()
 

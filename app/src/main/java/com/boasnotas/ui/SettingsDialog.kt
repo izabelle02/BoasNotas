@@ -66,6 +66,14 @@ object SettingsDialog {
                 })
             }
         box.addView(pagesGroup)
+        box.addView(
+            MaterialSwitch(activity).apply {
+                text = "Puxar além da última página cria uma página nova"
+                isChecked = settings.pullToAddPage
+                setOnCheckedChangeListener { _, c -> settings.pullToAddPage = c }
+                setPadding(0, activity.dpi(4), 0, activity.dpi(4))
+            },
+        )
 
         box.addView(header("Escrita"))
         fun switch(text: String, value: Boolean, onChange: (Boolean) -> Unit) =

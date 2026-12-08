@@ -256,10 +256,39 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun newFolderDialog() {
         val parent = currentFolder
-        askName("Nova pasta", "") { name ->
-            val color = Palette.folders[folders.size % Palette.folders.size]
-            NotebookStore.io.execute { store.createFolder(name, color, parent); runOnUiThread { refresh() } }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpi(22), dpi(8), dpi(22), 0)
         }
+        val input = EditText(this).apply {
+            hint = "Nome da pasta"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        box.addView(input)
+        box.addView(label("Cor da pasta"))
+        var color = Palette.folders[folders.size % Palette.folders.size]
+        val grid = android.widget.GridLayout(this).apply { columnCount = 6 }
+        val swatches = Palette.folders.map { SwatchView(this, it) }
+        swatches.forEach { sw ->
+            sw.isSelected = sw.color == color
+            sw.setOnClickListener {
+                color = sw.color
+                swatches.forEach { it.isSelected = it === sw }
+            }
+            grid.addView(sw)
+        }
+        box.addView(grid)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Nova pasta")
+            .setView(box)
+            .setPositiveButton("Criar") { _, _ ->
+                val name = input.text.toString().trim().ifEmpty { "Nova pasta" }
+                val c = color
+                NotebookStore.io.execute { store.createFolder(name, c, parent); runOnUiThread { refresh() } }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+        input.requestFocus()
     }
 
     private fun showFolderOptions(anchor: View, f: FolderInfo) {

@@ -145,6 +145,17 @@ class ScreensTest {
                 pen.performClick()
                 pen.performClick()
 
+                // copiar e colar com o laço
+                canvas.tool = ToolKind.PEN
+                drag(canvas, 300f to 300f, 500f to 320f)
+                canvas.tool = ToolKind.LASSO
+                drag(canvas, 200f to 200f, 900f to 700f)
+                if (canvas.hasSelection) {
+                    assertTrue(canvas.copySelection())
+                    canvas.pasteAt(0, 200f, 300f)
+                    canvas.draw(Canvas(bmp))
+                }
+
                 // troca para a outra aba e volta
                 tabRow.getChildAt(0).performClick()
                 canvas.draw(Canvas(bmp))

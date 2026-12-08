@@ -40,6 +40,11 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean("horizontalPages", false)
         set(v) = prefs.edit().putBoolean("horizontalPages", v).apply()
 
+    /** Puxar além da última página cria uma página nova. */
+    var pullToAddPage: Boolean
+        get() = prefs.getBoolean("pullToAddPage", true)
+        set(v) = prefs.edit().putBoolean("pullToAddPage", v).apply()
+
     /** A borracha só apaga o que foi feito com o marca-texto. */
     var eraseHighlighterOnly: Boolean
         get() = prefs.getBoolean("eraseHighlighterOnly", false)

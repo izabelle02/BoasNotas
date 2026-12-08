@@ -81,6 +81,10 @@ class NoteCanvasView @JvmOverloads constructor(
         fun onSelectionChanged(hasSelection: Boolean)
         /** Toque com a ferramenta Texto: criar ([existing] == null) ou editar uma caixa de texto. */
         fun onTextRequest(pageIndex: Int, x: Float, y: Float, existing: TextBox?)
+        /** Toque com o laço num lugar vazio, com algo copiado: oferecer "Colar" em (sx, sy) da tela. */
+        fun onPasteRequest(pageIndex: Int, x: Float, y: Float, sx: Float, sy: Float)
+        /** Uma página nova foi criada puxando além do fim do caderno. */
+        fun onPageAdded(index: Int)
     }
 
     var listener: Listener? = null
@@ -593,6 +597,7 @@ class NoteCanvasView @JvmOverloads constructor(
             }
         }
         drawLaser(canvas)
+        drawPullHint(canvas)
         // Cursor da borracha
         if (cursorVisible) {
             val r = eraserRadius * zoom
@@ -1269,7 +1274,74 @@ class NoteCanvasView @JvmOverloads constructor(
         return hypot(sx - hx, sy - hy) < (HANDLE_RADIUS_DP + 14f) * density
     }
 
+    private var hadSelectionAtDown = false
+
+    /** Toque com o laço: seleciona o que estiver ali; num lugar vazio, oferece "Colar". */
+    private fun tapWithLasso(pageIndex: Int, px: Float, py: Float, hadSelection: Boolean) {
+        if (selectAt(pageIndex, px, py)) return
+        if (!hadSelection && InkClipboard.hasContent) {
+            listener?.onPasteRequest(
+                pageIndex, px, py,
+                offX + (pageLeft[pageIndex] + px) * zoom, offY + (pageTop[pageIndex] + py) * zoom,
+            )
+        }
+    }
+
+    // ---------- Copiar / colar ----------
+
+    /** Copia o que está selecionado (pode colar em qualquer página ou caderno). */
+    fun copySelection(): Boolean {
+        val sel = selection ?: return false
+        InkClipboard.set(sel.strokes, sel.texts, sel.images, assetsDir)
+        return true
+    }
+
+    /** Recorta: copia e apaga. */
+    fun cutSelection() {
+        if (copySelection()) deleteSelection()
+    }
+
+    /** Cola o que foi copiado, centralizado no ponto (x, y) da página. */
+    fun pasteAt(pageIndex: Int, x: Float, y: Float) {
+        val page = notebook.pages.getOrNull(pageIndex) ?: return
+        val clip = InkClipboard
+        if (!clip.hasContent) return
+        val all = ArrayList<FloatArray>()
+        Geometry.unionBounds(clip.strokes)?.let { all.add(it) }
+        clip.texts.forEach { all.add(ItemRenderer.textBounds(it)) }
+        clip.images.forEach { all.add(ItemRenderer.imageBounds(it)) }
+        val cx = (all.minOf { it[0] } + all.maxOf { it[2] }) / 2f
+        val cy = (all.minOf { it[1] } + all.maxOf { it[3] }) / 2f
+        val dx = x - cx
+        val dy = y - cy
+        val strokes = clip.strokes.map { it.translated(dx, dy) }
+        val texts = clip.texts.map { it.translated(dx, dy).copy(id = NotebookStore.newId()) }
+        // Imagens de outro caderno: copia o arquivo para dentro deste caderno.
+        val here = assetsDir
+        val images = clip.images.map { im ->
+            var file = im.file
+            val from = clip.assetsDir
+            if (here != null && from != null && from.canonicalPath != here.canonicalPath) {
+                val src = File(from, im.file)
+                if (src.exists()) {
+                    here.mkdirs()
+                    file = NotebookStore.newId() + "." + src.extension.ifEmpty { "jpg" }
+                    runCatching { src.copyTo(File(here, file)) }
+                }
+            }
+            im.translated(dx, dy).copy(id = NotebookStore.newId(), file = file)
+        }
+        clearSelection()
+        val before = page.content
+        val after = PageContent(before.strokes + strokes, before.texts + texts, before.images + images)
+        page.content = after
+        pushEdit(ContentEdit(page, before, after))
+        if (tool != ToolKind.LASSO) tool = ToolKind.LASSO
+        setSelection(Selection.of(page, strokes, texts, images))
+    }
+
     private fun startLasso(sx: Float, sy: Float) {
+        hadSelectionAtDown = selection != null
         clearSelection()
         val pi = pageAtDoc(toDocX(sx), toDocY(sy), tolerance = 20f)
         if (pi < 0) {
@@ -1301,7 +1373,7 @@ class NoteCanvasView @JvmOverloads constructor(
         var len = 0f
         for (i in 1 until poly.size / 2) len += hypot(poly[i * 2] - poly[i * 2 - 2], poly[i * 2 + 1] - poly[i * 2 - 1])
         if (len * zoom < 10f * density) {
-            if (poly.size >= 2) selectAt(lassoPage, poly[0], poly[1])
+            if (poly.size >= 2) tapWithLasso(lassoPage, poly[0], poly[1], hadSelectionAtDown)
             overlay.invalidate()
             return
         }
@@ -1348,7 +1420,7 @@ class NoteCanvasView @JvmOverloads constructor(
         val px = toDocX(sx) - pageLeft[pi]
         val py = toDocY(sy) - pageTop[pi]
         if (tool == ToolKind.LASSO) {
-            selectAt(pi, px, py)
+            tapWithLasso(pi, px, py, selection != null)
             return
         }
         val page = notebook.pages[pi]
@@ -1579,6 +1651,20 @@ class NoteCanvasView @JvmOverloads constructor(
         var scale = 1f
         if (c >= 2 && navLastSpan > 10f) scale = span / navLastSpan
         navTravel += abs(fx - navLastX) + abs(fy - navLastY) + abs(span - navLastSpan)
+        // Puxar além do fim do caderno: cria uma página nova ao soltar.
+        if (c == 1 && navMaxPointers == 1 && settings.pullToAddPage) {
+            val delta = if (horizontal) fx - navLastX else fy - navLastY
+            if (pullAmount > 0f || (atEnd() && delta < 0f)) {
+                pullAmount = max(0f, pullAmount - delta)
+                overlay.invalidate()
+                if (pullAmount > 0f) {
+                    navLastX = fx
+                    navLastY = fy
+                    navLastSpan = span
+                    return
+                }
+            }
+        }
         if (navTravel > touchSlop || c == 1) {
             val newZoom = (zoom * scale).coerceIn(minZoom, maxZoom)
             val k = newZoom / zoom
@@ -1592,7 +1678,62 @@ class NoteCanvasView @JvmOverloads constructor(
         navLastSpan = span
     }
 
+    private var pullAmount = 0f
+    private val pullThreshold get() = 110f * density
+
+    /** Já está no fim do caderno (última página encostada na borda)? */
+    private fun atEnd(): Boolean = if (horizontal) {
+        val cw = docWidth * zoom
+        cw <= width || offX <= width - cw + 1f
+    } else {
+        val ch = docHeight * zoom
+        ch <= height || offY <= height - ch + 1f
+    }
+
+    private fun drawPullHint(canvas: Canvas) {
+        if (pullAmount <= 0f) return
+        val ready = pullAmount >= pullThreshold
+        val text = if (ready) "Solte para adicionar uma página" else "Continue puxando para adicionar uma página"
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = 15f * density
+            color = Color.WHITE
+        }
+        val tw = p.measureText(text)
+        val pad = 14f * density
+        val h = 40f * density
+        val cx: Float
+        val cy: Float
+        if (horizontal) {
+            cx = width - tw / 2 - pad - 16f * density - min(pullAmount, pullThreshold) * 0.3f
+            cy = height / 2f
+        } else {
+            cx = width / 2f
+            cy = height - h - 12f * density - min(pullAmount, pullThreshold) * 0.3f
+        }
+        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (ready) 0xEE3F51B5.toInt() else 0xCC55595F.toInt()
+        }
+        tileRect.set(cx - tw / 2 - pad, cy - h / 2, cx + tw / 2 + pad, cy + h / 2)
+        canvas.drawRoundRect(tileRect, h / 2, h / 2, bg)
+        canvas.drawText(text, cx - tw / 2, cy + p.textSize * 0.35f, p)
+    }
+
     private fun endNavigation(fling: Boolean) {
+        if (pullAmount > 0f) {
+            val add = fling && pullAmount >= pullThreshold
+            pullAmount = 0f
+            overlay.invalidate()
+            velocity?.recycle()
+            velocity = null
+            mode = Mode.NONE
+            if (add) {
+                val last = notebook.pages.lastIndex
+                val lp = notebook.pages[last]
+                val at = addPage(last, if (lp.isPdf) notebook.defaultTemplate else lp.template)
+                listener?.onPageAdded(at)
+            }
+            return
+        }
         val now = SystemClock.uptimeMillis()
         val tap = navTravel < touchSlop * 2 && now - navStartTime < 300
         if (fling && tap && navMaxPointers == 1 && (tool == ToolKind.TEXT || tool == ToolKind.LASSO)) {
