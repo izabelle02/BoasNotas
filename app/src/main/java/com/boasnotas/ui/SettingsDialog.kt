@@ -54,6 +54,19 @@ object SettingsDialog {
             )
         )
 
+        box.addView(header("Páginas"))
+        val pagesGroup = RadioGroup(activity)
+        listOf(false to "Uma embaixo da outra (rolar para baixo)", true to "Lado a lado (passar para o lado, como um livro)")
+            .forEach { (horizontal, text) ->
+                pagesGroup.addView(RadioButton(activity).apply {
+                    id = View.generateViewId()
+                    this.text = text
+                    isChecked = settings.horizontalPages == horizontal
+                    setOnCheckedChangeListener { _, checked -> if (checked) settings.horizontalPages = horizontal }
+                })
+            }
+        box.addView(pagesGroup)
+
         box.addView(header("Escrita"))
         fun switch(text: String, value: Boolean, onChange: (Boolean) -> Unit) =
             MaterialSwitch(activity).apply {

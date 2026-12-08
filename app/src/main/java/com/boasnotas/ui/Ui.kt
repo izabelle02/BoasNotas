@@ -25,6 +25,20 @@ object Palette {
         0xFF6D4C41.toInt(), 0xFF546E7A.toInt(), 0xFF212121.toInt(), 0xFFFDD835.toInt(),
     )
 
+    val folders = intArrayOf(
+        0xFF5C8DF6.toInt(), 0xFF26A69A.toInt(), 0xFF66BB6A.toInt(), 0xFFFFB300.toInt(),
+        0xFFFF7043.toInt(), 0xFFEC407A.toInt(), 0xFFAB47BC.toInt(), 0xFF8D6E63.toInt(),
+        0xFF78909C.toInt(), 0xFF5C6BC0.toInt(), 0xFFEF5350.toInt(), 0xFF424242.toInt(),
+    )
+
+    /** As 5 cores que ficam na barra (a pessoa pode trocar cada uma pela paleta). */
+    val penSlots = intArrayOf(
+        0xFF1C1C1E.toInt(), 0xFF1E4FD8.toInt(), 0xFFD32F2F.toInt(), 0xFF2E7D32.toInt(), 0xFF7B1FA2.toInt(),
+    )
+    val highlighterSlots = intArrayOf(
+        0xFFFFE135.toInt(), 0xFF7CF29A.toInt(), 0xFFFF8AD8.toInt(), 0xFF7CC8FF.toInt(), 0xFFFFB45C.toInt(),
+    )
+
     /** Espessuras (pt) fina / média / grossa. */
     val penWidths = floatArrayOf(1.1f, 2.0f, 3.4f)
     val highlighterWidths = floatArrayOf(8f, 14f, 22f)

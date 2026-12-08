@@ -52,7 +52,7 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
-enum class ToolKind { PEN, HIGHLIGHTER, ERASER, LASSO, TEXT }
+enum class ToolKind { PEN, HIGHLIGHTER, ERASER, LASSO, TEXT, LASER }
 
 /**
  * A folha onde se escreve. Mostra as páginas uma embaixo da outra (rolagem contínua).
@@ -84,7 +84,12 @@ class NoteCanvasView @JvmOverloads constructor(
     }
 
     var listener: Listener? = null
-    val history = History()
+    var history = History()
+        private set
+
+    /** Páginas lado a lado (rolando para o lado) em vez de uma embaixo da outra. */
+    var horizontal = false
+        private set
 
     private lateinit var notebook: Notebook
     private var worker: PageWorker? = null
@@ -155,13 +160,64 @@ class NoteCanvasView @JvmOverloads constructor(
         isFocusableInTouchMode = true
     }
 
-    fun setup(nb: Notebook, worker: PageWorker?, settings: AppSettings, startPage: Int, assetsDir: File?) {
+    /**
+     * Mostra um caderno. Pode ser chamado de novo para trocar de caderno (abas): tudo o que era
+     * do caderno anterior (seleção, imagens guardadas, fundo de PDF) é descartado.
+     */
+    fun setup(
+        nb: Notebook, worker: PageWorker?, settings: AppSettings, startPage: Int, assetsDir: File?,
+        history: History = History(),
+    ) {
+        if (mode in drawingModes) cancelGesture()
+        stopFling()
+        mode = Mode.NONE
+        selection = null
+        lassoPoints.clear()
+        livePoints.clear()
+        laserTrails.clear()
+        pdfBase.clear()
+        pdfPending.clear()
+        tile = null
+        tileGeneration++
+        imageCache.clear()
+        imagePending.clear()
         this.notebook = nb
         this.worker = worker
         this.settings = settings
         this.startPage = startPage
         this.assetsDir = assetsDir
+        this.history = history
+        this.horizontal = settings.horizontalPages
+        laidOut = false
+        currentPage = -1
+        zoom = 1f
+        offX = 0f
+        offY = 0f
         relayout()
+        content.invalidate()
+        overlay.invalidate()
+    }
+
+    /** Troca entre páginas embaixo uma da outra / lado a lado, mantendo a página atual. */
+    fun setHorizontal(value: Boolean) {
+        if (value == horizontal || !::notebook.isInitialized) return
+        val page = currentPageIndex
+        horizontal = value
+        startPage = page
+        laidOut = false
+        relayout()
+    }
+
+    private fun computeFit(): Float {
+        val pages = notebook.pages
+        var maxW = 1f
+        var maxH = 1f
+        for (p in pages) { maxW = max(maxW, p.width); maxH = max(maxH, p.height) }
+        return if (horizontal) {
+            min(width / (maxW + 2 * MARGIN), max(1, height) / (maxH + 2 * MARGIN))
+        } else {
+            width / docWidth
+        }
     }
 
     val pageCount get() = notebook.pages.size
@@ -177,18 +233,30 @@ class NoteCanvasView @JvmOverloads constructor(
         pageLeft = FloatArray(n)
         pageTop = FloatArray(n)
         var maxW = 0f
-        for (p in pages) maxW = max(maxW, p.width)
-        var y = MARGIN
-        for (i in 0 until n) {
-            pageLeft[i] = MARGIN + (maxW - pages[i].width) / 2f
-            pageTop[i] = y
-            y += pages[i].height + GAP
+        var maxH = 0f
+        for (p in pages) { maxW = max(maxW, p.width); maxH = max(maxH, p.height) }
+        if (horizontal) {
+            var x = MARGIN
+            for (i in 0 until n) {
+                pageLeft[i] = x
+                pageTop[i] = MARGIN + (maxH - pages[i].height) / 2f
+                x += pages[i].width + GAP
+            }
+            docWidth = x - GAP + MARGIN
+            docHeight = maxH + 2 * MARGIN
+        } else {
+            var y = MARGIN
+            for (i in 0 until n) {
+                pageLeft[i] = MARGIN + (maxW - pages[i].width) / 2f
+                pageTop[i] = y
+                y += pages[i].height + GAP
+            }
+            docWidth = maxW + 2 * MARGIN
+            docHeight = y - GAP + MARGIN
         }
-        docWidth = maxW + 2 * MARGIN
-        docHeight = y - GAP + MARGIN
         if (width > 0) {
             val oldFit = fitZoom
-            fitZoom = width / docWidth
+            fitZoom = computeFit()
             if (!laidOut) {
                 zoom = fitZoom
                 laidOut = true
@@ -210,10 +278,15 @@ class NoteCanvasView @JvmOverloads constructor(
         }
         // Mantém o mesmo ponto do documento no topo da tela (ex.: ao girar o tablet).
         val docTop = -offY / zoom
+        val page = currentPageIndex
         val wasFit = abs(zoom - fitZoom) < fitZoom * 0.01f
         val oldFit = fitZoom
-        fitZoom = w / docWidth
+        fitZoom = computeFit()
         zoom = if (wasFit) fitZoom else zoom * (fitZoom / oldFit)
+        if (horizontal) {
+            scrollToPage(page)
+            return
+        }
         offY = -docTop * zoom
         clampAndRefresh()
     }
@@ -238,9 +311,14 @@ class NoteCanvasView @JvmOverloads constructor(
 
     private fun updateCurrentPage() {
         if (pageTop.isEmpty()) return
-        val centerY = (height / 2f - offY) / zoom
         var idx = 0
-        for (i in pageTop.indices) if (pageTop[i] - GAP / 2f <= centerY) idx = i
+        if (horizontal) {
+            val centerX = (width / 2f - offX) / zoom
+            for (i in pageLeft.indices) if (pageLeft[i] - GAP / 2f <= centerX) idx = i
+        } else {
+            val centerY = (height / 2f - offY) / zoom
+            for (i in pageTop.indices) if (pageTop[i] - GAP / 2f <= centerY) idx = i
+        }
         if (idx != currentPage) {
             currentPage = idx
             listener?.onCurrentPageChanged(idx, pageTop.size)
@@ -250,7 +328,12 @@ class NoteCanvasView @JvmOverloads constructor(
     fun scrollToPage(index: Int) {
         if (index !in pageTop.indices) return
         stopFling()
-        offY = -(pageTop[index] - MARGIN / 2f) * zoom
+        if (horizontal) {
+            offX = width / 2f - (pageLeft[index] + notebook.pages[index].width / 2f) * zoom
+            offY = height / 2f - (pageTop[index] + notebook.pages[index].height / 2f) * zoom
+        } else {
+            offY = -(pageTop[index] - MARGIN / 2f) * zoom
+        }
         clampAndRefresh()
         if (currentPage != index && height > 0) {
             // garante o aviso mesmo quando a página é menor que a tela
@@ -293,6 +376,7 @@ class NoteCanvasView @JvmOverloads constructor(
             val page = pages[i]
             val top = pageTop[i]
             if (top > viewBottom || top + page.height < viewTop) continue
+            if (pageLeft[i] > viewRight || pageLeft[i] + page.width < viewLeft) continue
             visibleCount++
             canvas.save()
             canvas.translate(offX + pageLeft[i] * zoom, offY + top * zoom)
@@ -508,6 +592,7 @@ class NoteCanvasView @JvmOverloads constructor(
                 canvas.drawCircle(r + pad, btm + pad, hr, lassoPaint)
             }
         }
+        drawLaser(canvas)
         // Cursor da borracha
         if (cursorVisible) {
             val r = eraserRadius * zoom
@@ -531,7 +616,7 @@ class NoteCanvasView @JvmOverloads constructor(
     // Toque
     // ======================================================================
 
-    private enum class Mode { NONE, DRAW, ERASE, LASSO, MOVE_SELECTION, RESIZE_SELECTION, TEXT_TAP, NAVIGATE, IGNORE }
+    private enum class Mode { NONE, DRAW, ERASE, LASSO, MOVE_SELECTION, RESIZE_SELECTION, TEXT_TAP, LASER, NAVIGATE, IGNORE }
 
     private var mode = Mode.NONE
     private var activeId = -1
@@ -647,7 +732,11 @@ class NoteCanvasView @JvmOverloads constructor(
             MotionEvent.ACTION_SCROLL -> {
                 // Roda do mouse / teclado com touchpad (ex.: Samsung DeX)
                 stopFling()
-                offY += ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 80f * density
+                if (horizontal) {
+                    offX += ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 80f * density
+                } else {
+                    offY += ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 80f * density
+                }
                 offX -= ev.getAxisValue(MotionEvent.AXIS_HSCROLL) * 80f * density
                 clampAndRefresh()
                 return true
@@ -663,7 +752,7 @@ class NoteCanvasView @JvmOverloads constructor(
         }
     }
 
-    private val drawingModes = setOf(Mode.DRAW, Mode.ERASE, Mode.LASSO, Mode.MOVE_SELECTION, Mode.RESIZE_SELECTION, Mode.TEXT_TAP)
+    private val drawingModes = setOf(Mode.DRAW, Mode.ERASE, Mode.LASSO, Mode.MOVE_SELECTION, Mode.RESIZE_SELECTION, Mode.TEXT_TAP, Mode.LASER)
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(ev: MotionEvent): Boolean {
@@ -712,7 +801,7 @@ class NoteCanvasView @JvmOverloads constructor(
         when (mode) {
             Mode.IGNORE -> return
             Mode.NAVIGATE -> { navReset(ev, -1); navMaxPointers = max(navMaxPointers, fingerCount(ev, -1)); return }
-            Mode.DRAW, Mode.ERASE, Mode.LASSO, Mode.MOVE_SELECTION, Mode.RESIZE_SELECTION, Mode.TEXT_TAP -> {
+            Mode.DRAW, Mode.ERASE, Mode.LASSO, Mode.MOVE_SELECTION, Mode.RESIZE_SELECTION, Mode.TEXT_TAP, Mode.LASER -> {
                 if (activeIsStylus) return // palma da mão encostando enquanto escreve
                 // Segundo dedo: era para rolar/dar zoom, não para desenhar.
                 val shortStroke = now - gestureDownTime < 300
@@ -762,6 +851,11 @@ class NoteCanvasView @JvmOverloads constructor(
                 selection != null && selectionHit(sx, sy) -> startMoveSelection(sx, sy)
                 else -> startLasso(sx, sy)
             }
+            ToolKind.LASER -> {
+                mode = Mode.LASER
+                laserTrails.add(ArrayList())
+                addLaserPoint(sx, sy)
+            }
             ToolKind.TEXT -> {
                 mode = Mode.TEXT_TAP
                 tapStartX = sx
@@ -774,7 +868,7 @@ class NoteCanvasView @JvmOverloads constructor(
     private fun onMove(ev: MotionEvent) {
         when (mode) {
             Mode.NAVIGATE -> navMove(ev)
-            Mode.DRAW, Mode.ERASE, Mode.LASSO, Mode.MOVE_SELECTION, Mode.RESIZE_SELECTION, Mode.TEXT_TAP -> {
+            Mode.DRAW, Mode.ERASE, Mode.LASSO, Mode.MOVE_SELECTION, Mode.RESIZE_SELECTION, Mode.TEXT_TAP, Mode.LASER -> {
                 val idx = ev.findPointerIndex(activeId)
                 if (idx < 0) return
                 if (activeIsStylus && updatePenButton(buttonPressed(ev))) {
@@ -820,6 +914,7 @@ class NoteCanvasView @JvmOverloads constructor(
             Mode.LASSO -> addLassoPoint(sx, sy)
             Mode.MOVE_SELECTION -> moveSelectionTo(sx, sy)
             Mode.RESIZE_SELECTION -> resizeTo(sx, sy)
+            Mode.LASER -> addLaserPoint(sx, sy)
             Mode.TEXT_TAP -> if (hypot(sx - tapStartX, sy - tapStartY) > touchSlop) tapMoved = true
             else -> Unit
         }
@@ -984,6 +1079,56 @@ class NoteCanvasView @JvmOverloads constructor(
         overlay.invalidate()
     }
 
+    // ---------- Caneta laser: um rastro vermelho que some sozinho (não fica salvo) ----------
+    private class LaserPoint(val x: Float, val y: Float, val t: Long)
+
+    private val laserTrails = ArrayList<ArrayList<LaserPoint>>()
+    private val laserGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.rgb(0xFF, 0x2D, 0x2D)
+    }
+    private val laserCore = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.rgb(0xFF, 0xE5, 0xE5)
+    }
+
+    private fun addLaserPoint(sx: Float, sy: Float) {
+        laserTrails.lastOrNull()?.add(LaserPoint(toDocX(sx), toDocY(sy), SystemClock.uptimeMillis()))
+        overlay.postInvalidateOnAnimation()
+    }
+
+    private fun drawLaser(canvas: Canvas) {
+        if (laserTrails.isEmpty()) return
+        val now = SystemClock.uptimeMillis()
+        // tira o que já sumiu
+        laserTrails.forEach { trail -> trail.removeAll { now - it.t > LASER_LIFE_MS } }
+        laserTrails.removeAll { it.isEmpty() && !(mode == Mode.LASER && it === laserTrails.lastOrNull()) }
+        for (trail in laserTrails) {
+            for (i in trail.indices) {
+                val p = trail[i]
+                val a = 1f - (now - p.t).toFloat() / LASER_LIFE_MS
+                if (a <= 0f) continue
+                val x1 = offX + p.x * zoom
+                val y1 = offY + p.y * zoom
+                val prev = if (i > 0) trail[i - 1] else p
+                val x0 = offX + prev.x * zoom
+                val y0 = offY + prev.y * zoom
+                laserGlow.alpha = (a * 90).toInt()
+                laserGlow.strokeWidth = 12f * density
+                canvas.drawLine(x0, y0, x1, y1, laserGlow)
+                laserGlow.alpha = (a * 200).toInt()
+                laserGlow.strokeWidth = 6f * density
+                canvas.drawLine(x0, y0, x1, y1, laserGlow)
+                laserCore.alpha = (a * 255).toInt()
+                laserCore.strokeWidth = 2.2f * density
+                canvas.drawLine(x0, y0, x1, y1, laserCore)
+            }
+        }
+        if (laserTrails.isNotEmpty()) overlay.postInvalidateOnAnimation()
+    }
+
     // ---------- Borracha ----------
     private var eraseLastX = 0f
     private var eraseLastY = 0f
@@ -1012,6 +1157,7 @@ class NoteCanvasView @JvmOverloads constructor(
     private fun eraseSegment(ax: Float, ay: Float, bx: Float, by: Float) {
         val r = eraserRadius
         val whole = settings.eraseWholeStroke
+        val onlyHighlighter = settings.eraseHighlighterOnly
         val pages = notebook.pages
         for (i in pages.indices) {
             val page = pages[i]
@@ -1023,7 +1169,9 @@ class NoteCanvasView @JvmOverloads constructor(
             val strokes = page.strokes
             var out: ArrayList<Stroke>? = null
             for ((k, s) in strokes.withIndex()) {
-                val result: List<Stroke>? = if (whole) {
+                val result: List<Stroke>? = if (onlyHighlighter && s.tool != Tool.HIGHLIGHTER) {
+                    null
+                } else if (whole) {
                     if (Geometry.strokeTouches(s, x0, y0, x1, y1, r)) emptyList() else null
                 } else {
                     Geometry.eraseFromStroke(s, x0, y0, x1, y1, r)
@@ -1384,6 +1532,7 @@ class NoteCanvasView @JvmOverloads constructor(
         stopFling()
         mode = Mode.NAVIGATE
         navStartTime = now
+        navStartPage = currentPageIndex
         navTravel = 0f
         navMaxPointers = fingerCount(ev, -1)
         velocity?.recycle()
@@ -1450,6 +1599,20 @@ class NoteCanvasView @JvmOverloads constructor(
             handleTap(navLastX, navLastY)
         } else if (fling && tap && navMaxPointers >= 2 && settings.tapGestures) {
             if (navMaxPointers == 2) undo() else redo()
+        } else if (fling && horizontal && zoom <= fitZoom * 1.05f) {
+            // Páginas lado a lado sem zoom: "vira" a página, como num livro.
+            var vx = 0f
+            velocity?.let { vt ->
+                vt.computeCurrentVelocity(1000, maxFling.toFloat())
+                vx = vt.xVelocity
+            }
+            val thr = 400f * density
+            val target = when {
+                navMaxPointers == 1 && vx < -thr -> navStartPage + 1
+                navMaxPointers == 1 && vx > thr -> navStartPage - 1
+                else -> currentPageIndex
+            }.coerceIn(0, max(0, notebook.pages.size - 1))
+            snapToPage(target)
         } else if (fling && navMaxPointers == 1) {
             velocity?.let { vt ->
                 vt.computeCurrentVelocity(1000, maxFling.toFloat())
@@ -1461,6 +1624,19 @@ class NoteCanvasView @JvmOverloads constructor(
         velocity?.recycle()
         velocity = null
         mode = Mode.NONE
+    }
+
+    private var navStartPage = 0
+
+    /** Desliza suavemente até a página [index] ficar centralizada (modo lado a lado). */
+    private fun snapToPage(index: Int) {
+        val page = notebook.pages.getOrNull(index) ?: return
+        var tx = width / 2f - (pageLeft[index] + page.width / 2f) * zoom
+        val cw = docWidth * zoom
+        tx = if (cw <= width) (width - cw) / 2f else tx.coerceIn(width - cw, 0f)
+        scroller.forceFinished(true)
+        scroller.startScroll(offX.toInt(), offY.toInt(), (tx - offX).toInt(), 0, 260)
+        postOnAnimation(flingRunnable)
     }
 
     private fun startFling(vx: Float, vy: Float) {
@@ -1532,6 +1708,13 @@ class NoteCanvasView @JvmOverloads constructor(
         return at
     }
 
+    /** Botão rápido: nova página logo depois da atual, com o mesmo papel dela. */
+    fun addPageLikeCurrent(): Int {
+        val cur = notebook.pages.getOrNull(currentPageIndex)
+        val template = if (cur == null || cur.isPdf) notebook.defaultTemplate else cur.template
+        return addPage(currentPageIndex, template)
+    }
+
     fun duplicatePage(index: Int) {
         if (index !in notebook.pages.indices) return
         clearSelection()
@@ -1578,6 +1761,7 @@ class NoteCanvasView @JvmOverloads constructor(
         private const val PALM_GUARD_MS = 400L
         private const val HANDLE_RADIUS_DP = 9f
         private const val SHAPE_HOLD_MS = 550L
+        private const val LASER_LIFE_MS = 900L
 
         // Algumas canetas Samsung mandam estas ações quando o botão lateral está apertado.
         private const val SAMSUNG_SPEN_DOWN = 211

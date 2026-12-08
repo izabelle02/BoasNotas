@@ -27,7 +27,12 @@ data class NotebookInfo(
     val modified: Long,
     val pageCount: Int,
     val thumbnail: File,
+    /** Pasta onde o caderno está (null = estante principal). */
+    val folder: String? = null,
 )
+
+/** Uma pasta da estante. [parent] = pasta "mãe" (null = estante principal). */
+data class FolderInfo(val id: String, val name: String, val color: Int, val parent: String?)
 
 /**
  * Guarda os cadernos na memória interna do app:
@@ -61,6 +66,7 @@ class NotebookStore(context: Context) {
                     modified = m.optLong("modified", d.lastModified()),
                     pageCount = m.optInt("pageCount", 0),
                     thumbnail = File(d, "thumb.png"),
+                    folder = m.optString("folder", "").ifEmpty { null },
                 )
             } catch (e: Exception) {
                 null
@@ -104,8 +110,10 @@ class NotebookStore(context: Context) {
     @Synchronized
     fun writeMeta(nb: NotebookMeta, pageCount: Int) {
         val d = dir(nb.id).apply { mkdirs() }
-        val m = JSONObject()
-            .put("title", nb.title)
+        // começa do meta.json que já existe, para não perder o que o editor não conhece (ex.: a pasta)
+        val old = File(d, "meta.json")
+        val m = (if (old.exists()) runCatching { JSONObject(old.readText()) }.getOrNull() else null) ?: JSONObject()
+        m.put("title", nb.title)
             .put("coverColor", nb.coverColor)
             .put("created", nb.created)
             .put("modified", nb.modified)
@@ -132,6 +140,77 @@ class NotebookStore(context: Context) {
 
     fun setCoverColor(id: String, color: Int) = updateMeta(id) { it.put("coverColor", color) }
 
+    fun moveToFolder(id: String, folder: String?) = updateMeta(id) {
+        if (folder == null) it.remove("folder") else it.put("folder", folder)
+    }
+
+    // ---------------- Pastas ----------------
+
+    private val foldersFile = File(appContext.filesDir, "folders.json")
+
+    @Synchronized
+    fun listFolders(): List<FolderInfo> = try {
+        val arr = JSONObject(foldersFile.readText()).getJSONArray("folders")
+        (0 until arr.length()).map {
+            val o = arr.getJSONObject(it)
+            FolderInfo(
+                o.getString("id"), o.optString("name", "Pasta"), o.optInt("color", DEFAULT_FOLDER),
+                o.optString("parent", "").ifEmpty { null },
+            )
+        }.sortedBy { it.name.lowercase() }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    @Synchronized
+    private fun writeFolders(list: List<FolderInfo>) {
+        val arr = org.json.JSONArray()
+        list.forEach { f ->
+            val o = JSONObject().put("id", f.id).put("name", f.name).put("color", f.color)
+            if (f.parent != null) o.put("parent", f.parent)
+            arr.put(o)
+        }
+        val tmp = File(foldersFile.parentFile, "folders.json.tmp")
+        tmp.writeText(JSONObject().put("folders", arr).toString())
+        if (!tmp.renameTo(foldersFile)) {
+            foldersFile.delete()
+            tmp.renameTo(foldersFile)
+        }
+    }
+
+    @Synchronized
+    fun createFolder(name: String, color: Int, parent: String?): FolderInfo {
+        val f = FolderInfo(newId(), name, color, parent)
+        writeFolders(listFolders() + f)
+        return f
+    }
+
+    @Synchronized
+    fun updateFolder(id: String, name: String? = null, color: Int? = null) {
+        writeFolders(listFolders().map { if (it.id == id) it.copy(name = name ?: it.name, color = color ?: it.color) else it })
+    }
+
+    /** Apaga a pasta. O que estava dentro (cadernos e subpastas) sobe para a pasta de cima. */
+    @Synchronized
+    fun deleteFolder(id: String) {
+        val all = listFolders()
+        val folder = all.firstOrNull { it.id == id } ?: return
+        writeFolders(all.filter { it.id != id }.map { if (it.parent == id) it.copy(parent = folder.parent) else it })
+        list().filter { it.folder == id }.forEach { moveToFolder(it.id, folder.parent) }
+    }
+
+    /** Move uma pasta para dentro de outra (sem deixar uma pasta entrar nela mesma). */
+    @Synchronized
+    fun moveFolder(id: String, parent: String?) {
+        val all = listFolders()
+        var p = parent
+        while (p != null) {
+            if (p == id) return
+            p = all.firstOrNull { it.id == p }?.parent
+        }
+        writeFolders(all.map { if (it.id == id) it.copy(parent = parent) else it })
+    }
+
     private fun updateMeta(id: String, change: (JSONObject) -> Unit) {
         val f = File(dir(id), "meta.json")
         val m = JSONObject(f.readText())
@@ -143,7 +222,7 @@ class NotebookStore(context: Context) {
         dir(id).deleteRecursively()
     }
 
-    fun create(title: String, coverColor: Int, template: PaperTemplate): Notebook {
+    fun create(title: String, coverColor: Int, template: PaperTemplate, folder: String? = null): Notebook {
         val now = System.currentTimeMillis()
         val nb = Notebook(
             id = UUID.randomUUID().toString(),
@@ -156,11 +235,12 @@ class NotebookStore(context: Context) {
             pages = mutableListOf(newPage(template)),
         )
         save(NotebookMeta.of(nb), nb.pages.map { it.snapshot() })
+        if (folder != null) moveToFolder(nb.id, folder)
         return nb
     }
 
     /** Copia o PDF para dentro do app e cria um caderno com uma página por página do PDF. */
-    fun importPdf(uri: Uri, coverColor: Int): Notebook {
+    fun importPdf(uri: Uri, coverColor: Int, folder: String? = null): Notebook {
         val id = UUID.randomUUID().toString()
         val d = dir(id).apply { mkdirs() }
         val pdf = pdfFile(id)
@@ -197,6 +277,7 @@ class NotebookStore(context: Context) {
                 pages = pages,
             )
             save(NotebookMeta.of(nb), pages)
+            if (folder != null) moveToFolder(nb.id, folder)
             return nb
         } catch (e: Exception) {
             d.deleteRecursively()
@@ -213,6 +294,7 @@ class NotebookStore(context: Context) {
 
     companion object {
         const val DEFAULT_COVER = 0xFF3F51B5.toInt()
+        const val DEFAULT_FOLDER = 0xFF5C8DF6.toInt()
 
         /** Uma única fila para ler/gravar arquivos: garante a ordem (salvar antes de listar). */
         val io: ExecutorService = Executors.newSingleThreadExecutor { r -> Thread(r, "boasnotas-io") }

@@ -2,7 +2,6 @@ package com.boasnotas.ui
 
 import android.content.Intent
 import android.content.res.ColorStateList
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -29,6 +28,7 @@ import com.boasnotas.BoasNotasApp
 import com.boasnotas.R
 import com.boasnotas.data.AppSettings
 import com.boasnotas.data.DriveSync
+import com.boasnotas.data.FolderInfo
 import com.boasnotas.data.HandwritingIndex
 import com.boasnotas.data.NotebookInfo
 import com.boasnotas.data.NotebookStore
@@ -48,6 +48,25 @@ class LibraryActivity : AppCompatActivity() {
     private lateinit var empty: View
     private val adapter = NotebookAdapter()
     private var items: List<NotebookInfo> = emptyList()
+    private var folders: List<FolderInfo> = emptyList()
+
+    /** O que aparece na grade: pastas primeiro, depois cadernos. */
+    private sealed class Entry {
+        class Folder(val folder: FolderInfo, val count: Int) : Entry()
+        class Book(val info: NotebookInfo) : Entry()
+    }
+
+    private var entries: List<Entry> = emptyList()
+
+    /** Pasta aberta agora (null = estante principal). */
+    private var currentFolder: String? = null
+
+    /** "Voltar" dentro de uma pasta sobe para a pasta de cima (na estante principal, sai do app). */
+    private val backInsideFolder = object : androidx.activity.OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            openFolder(folders.firstOrNull { it.id == currentFolder }?.parent)
+        }
+    }
 
     private val pickPdf = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) importPdf(uri)
@@ -63,8 +82,32 @@ class LibraryActivity : AppCompatActivity() {
                 driveError(e)
             }
         } else {
-            Toast.makeText(this, "Conexão com o Google Drive cancelada", Toast.LENGTH_SHORT).show()
+            // O Google devolve "cancelado" também quando o app não está registrado direito no Google Cloud.
+            val err = runCatching {
+                Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(res.data)
+            }.exceptionOrNull()
+            driveSetupHelp((err as? ApiException)?.statusCode, err?.message)
         }
+    }
+
+    /** Explica o que conferir no Google Cloud quando o Google não deixa conectar. */
+    private fun driveSetupHelp(code: Int?, detail: String?) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("O Google não deixou conectar")
+            .setMessage(
+                "Isso quase sempre quer dizer que falta (ou está diferente) o registro do app no Google Cloud. " +
+                    "Confira, no projeto do console.cloud.google.com:\n\n" +
+                    "1. Google Drive API: ATIVADA.\n" +
+                    "2. Tela de permissão OAuth / Público: app PUBLICADO (\"Em produção\"), " +
+                    "ou o seu e-mail incluído em \"Usuários de teste\".\n" +
+                    "3. Credenciais: um ID do cliente OAuth do tipo ANDROID com\n" +
+                    "   pacote: com.boasnotas\n" +
+                    "   SHA-1: 89:04:C6:C0:8C:C0:D6:F5:30:5F:8D:B6:92:64:62:8F:F0:AF:04:E3\n\n" +
+                    "Depois de corrigir, espere uns 5 minutos e tente de novo.\n\n" +
+                    "(código do Google: ${code ?: "-"} ${detail?.take(120) ?: ""})",
+            )
+            .setPositiveButton("OK", null)
+            .show()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -85,6 +128,10 @@ class LibraryActivity : AppCompatActivity() {
         findViewById<View>(R.id.btnSettings).setOnClickListener { SettingsDialog.show(this, AppSettings(this)) }
         findViewById<View>(R.id.btnSearch).setOnClickListener { startActivity(Intent(this, SearchActivity::class.java)) }
         findViewById<View>(R.id.btnDrive).setOnClickListener { driveDialog() }
+        findViewById<View>(R.id.btnNewFolder).setOnClickListener { newFolderDialog() }
+        findViewById<View>(R.id.btnUp).setOnClickListener { openFolder(folders.firstOrNull { it.id == currentFolder }?.parent) }
+        currentFolder = savedInstanceState?.getString("folder")
+        onBackPressedDispatcher.addCallback(this, backInsideFolder)
         HandwritingIndex.prepare(this)
         showLastCrash()
 
@@ -122,15 +169,178 @@ class LibraryActivity : AppCompatActivity() {
         NotebookStore.onChanged = null
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("folder", currentFolder)
+    }
+
     private fun refresh() {
         NotebookStore.io.execute {
             val list = store.list()
+            val fl = store.listFolders()
             runOnUiThread {
                 items = list
-                adapter.notifyDataSetChanged()
-                empty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+                folders = fl
+                rebuild()
             }
         }
+    }
+
+    private fun openFolder(id: String?) {
+        currentFolder = id
+        rebuild()
+        listView.scrollToPosition(0)
+    }
+
+    /** Monta a grade da pasta atual. Caderno numa pasta que não existe mais aparece na estante principal. */
+    private fun rebuild() {
+        val ids = folders.map { it.id }.toSet()
+        if (currentFolder != null && currentFolder !in ids) currentFolder = null
+        fun folderOf(n: NotebookInfo) = n.folder?.takeIf { it in ids }
+        fun countIn(f: String) = items.count { folderOf(it) == f } + folders.count { it.parent == f }
+        val here = ArrayList<Entry>()
+        folders.filter { (it.parent?.takeIf { p -> p in ids }) == currentFolder }
+            .forEach { here.add(Entry.Folder(it, countIn(it.id))) }
+        items.filter { folderOf(it) == currentFolder }.forEach { here.add(Entry.Book(it)) }
+        entries = here
+        adapter.notifyDataSetChanged()
+        empty.visibility = if (here.isEmpty()) View.VISIBLE else View.GONE
+        (empty as TextView).text = if (currentFolder == null) {
+            "Nenhum caderno ainda.\nToque em “Novo caderno” ou importe um PDF."
+        } else {
+            "Pasta vazia.\nCrie um caderno aqui ou mova cadernos para cá (toque longo num caderno → Mover para pasta)."
+        }
+        val title = findViewById<TextView>(R.id.libTitle)
+        title.text = folderPath(currentFolder) ?: getString(R.string.app_name)
+        findViewById<View>(R.id.btnUp).visibility = if (currentFolder != null) View.VISIBLE else View.GONE
+        backInsideFolder.isEnabled = currentFolder != null
+    }
+
+    /** "Escola › Matemática" (ou null para a estante principal). */
+    private fun folderPath(id: String?): String? {
+        if (id == null) return null
+        val names = ArrayList<String>()
+        var cur: String? = id
+        var guard = 0
+        while (cur != null && guard++ < 20) {
+            val f = folders.firstOrNull { it.id == cur } ?: break
+            names.add(0, f.name)
+            cur = f.parent
+        }
+        return names.joinToString(" › ")
+    }
+
+    // ---------------- Pastas ----------------
+
+    private fun askName(title: String, initial: String, onOk: (String) -> Unit) {
+        val input = EditText(this).apply {
+            setText(initial)
+            selectAll()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        val frame = LinearLayout(this).apply {
+            setPadding(dpi(22), dpi(8), dpi(22), 0)
+            addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setView(frame)
+            .setPositiveButton("OK") { _, _ ->
+                val t = input.text.toString().trim()
+                if (t.isNotEmpty()) onOk(t)
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+        input.requestFocus()
+    }
+
+    private fun newFolderDialog() {
+        val parent = currentFolder
+        askName("Nova pasta", "") { name ->
+            val color = Palette.folders[folders.size % Palette.folders.size]
+            NotebookStore.io.execute { store.createFolder(name, color, parent); runOnUiThread { refresh() } }
+        }
+    }
+
+    private fun showFolderOptions(anchor: View, f: FolderInfo) {
+        val popup = PopupMenu(this, anchor)
+        popup.menu.add(0, 1, 0, "Renomear")
+        popup.menu.add(0, 2, 0, "Mudar a cor")
+        popup.menu.add(0, 3, 0, "Mover para pasta…")
+        popup.menu.add(0, 4, 0, "Apagar pasta")
+        popup.setOnMenuItemClickListener {
+            when (it.itemId) {
+                1 -> askName("Renomear pasta", f.name) { n ->
+                    NotebookStore.io.execute { store.updateFolder(f.id, name = n); runOnUiThread { refresh() } }
+                }
+                2 -> pickColor("Cor da pasta", Palette.folders, f.color) { c ->
+                    NotebookStore.io.execute { store.updateFolder(f.id, color = c); runOnUiThread { refresh() } }
+                }
+                3 -> pickFolder("Mover a pasta \"${f.name}\" para…", exclude = f.id) { target ->
+                    NotebookStore.io.execute { store.moveFolder(f.id, target); runOnUiThread { refresh() } }
+                }
+                4 -> MaterialAlertDialogBuilder(this)
+                    .setTitle("Apagar a pasta \"${f.name}\"?")
+                    .setMessage("Os cadernos que estão dentro dela NÃO são apagados: eles voltam para a pasta de cima.")
+                    .setPositiveButton("Apagar pasta") { _, _ ->
+                        NotebookStore.io.execute { store.deleteFolder(f.id); runOnUiThread { refresh() } }
+                    }
+                    .setNegativeButton("Cancelar", null)
+                    .show()
+            }
+            true
+        }
+        popup.show()
+    }
+
+    /** Lista de pastas para escolher (ex.: mover um caderno). [exclude] some com a pasta e as de dentro dela. */
+    private fun pickFolder(title: String, exclude: String? = null, onPick: (String?) -> Unit) {
+        fun isInside(id: String, ancestor: String): Boolean {
+            var cur: String? = id
+            var guard = 0
+            while (cur != null && guard++ < 20) {
+                if (cur == ancestor) return true
+                cur = folders.firstOrNull { it.id == cur }?.parent
+            }
+            return false
+        }
+        val options = ArrayList<Pair<String?, String>>()
+        options.add(null to "Estante principal")
+        folders.filter { exclude == null || !isInside(it.id, exclude) }
+            .map { it.id to (folderPath(it.id) ?: it.name) }
+            .sortedBy { it.second.lowercase() }
+            .forEach { options.add(it) }
+        if (options.size == 1 && exclude == null) {
+            Toast.makeText(this, "Crie uma pasta primeiro (ícone de pasta com + no topo).", Toast.LENGTH_LONG).show()
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setItems(options.map { it.second }.toTypedArray()) { _, which -> onPick(options[which].first) }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun pickColor(title: String, colors: IntArray, current: Int, onPick: (Int) -> Unit) {
+        val grid = android.widget.GridLayout(this).apply {
+            columnCount = 6
+            setPadding(dpi(18), dpi(12), dpi(18), 0)
+        }
+        var dialog: androidx.appcompat.app.AlertDialog? = null
+        colors.forEach { c ->
+            grid.addView(SwatchView(this, c).apply {
+                isSelected = c == current
+                setOnClickListener {
+                    onPick(c)
+                    dialog?.dismiss()
+                }
+            })
+        }
+        dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(title)
+            .setView(grid)
+            .setNegativeButton("Cancelar", null)
+            .show()
     }
 
     // ---------------- Criar / importar ----------------
@@ -186,8 +396,9 @@ class LibraryActivity : AppCompatActivity() {
                 val title = name.text.toString().trim().ifEmpty { "Caderno" }
                 val c = cover
                 val t = template
+                val folder = currentFolder
                 NotebookStore.io.execute {
-                    val nb = store.create(title, c, t)
+                    val nb = store.create(title, c, t, folder)
                     runOnUiThread { EditorActivity.open(this, nb.id) }
                 }
             }
@@ -207,8 +418,9 @@ class LibraryActivity : AppCompatActivity() {
             .setCancelable(false)
             .show()
         val color = Palette.covers[items.size % Palette.covers.size]
+        val folder = currentFolder
         NotebookStore.io.execute {
-            val result = runCatching { store.importPdf(uri, color) }
+            val result = runCatching { store.importPdf(uri, color, folder) }
             runOnUiThread {
                 progress.dismiss()
                 result.onSuccess { EditorActivity.open(this, it.id) }
@@ -331,12 +543,11 @@ class LibraryActivity : AppCompatActivity() {
 
     private fun driveError(e: Throwable) {
         val code = (e as? ApiException)?.statusCode
-        val msg = if (code == CommonStatusCodes.DEVELOPER_ERROR || e.message?.contains("10:") == true) {
-            "O app ainda não está registrado no Google para usar o Drive. Isso se faz uma vez só, " +
-                "no Google Cloud (veja \"Ligar o Google Drive\" no README do projeto no GitHub)."
-        } else {
-            e.message ?: e.toString()
+        if (code == CommonStatusCodes.DEVELOPER_ERROR || e.message?.contains("10:") == true) {
+            driveSetupHelp(code, e.message)
+            return
         }
+        val msg = e.message ?: e.toString()
         MaterialAlertDialogBuilder(this)
             .setTitle("Não foi possível usar o Google Drive")
             .setMessage(msg)
@@ -350,12 +561,16 @@ class LibraryActivity : AppCompatActivity() {
         val popup = PopupMenu(this, anchor)
         popup.menu.add(0, 1, 0, "Renomear")
         popup.menu.add(0, 2, 0, "Mudar a cor da capa")
+        popup.menu.add(0, 4, 0, "Mover para pasta…")
         popup.menu.add(0, 3, 0, "Apagar")
         popup.setOnMenuItemClickListener {
             when (it.itemId) {
                 1 -> rename(info)
                 2 -> changeCover(info)
                 3 -> confirmDelete(info)
+                4 -> pickFolder("Mover \"${info.title}\" para…") { target ->
+                    NotebookStore.io.execute { store.moveToFolder(info.id, target); runOnUiThread { refresh() } }
+                }
             }
             true
         }
@@ -383,25 +598,9 @@ class LibraryActivity : AppCompatActivity() {
     }
 
     private fun changeCover(info: NotebookInfo) {
-        val colors = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dpi(18), dpi(12), dpi(18), 0)
+        pickColor("Cor da capa", Palette.covers, info.coverColor) { c ->
+            NotebookStore.io.execute { store.setCoverColor(info.id, c); runOnUiThread { refresh() } }
         }
-        var dialog: androidx.appcompat.app.AlertDialog? = null
-        Palette.covers.forEach { c ->
-            colors.addView(SwatchView(this, c).apply {
-                isSelected = c == info.coverColor
-                setOnClickListener {
-                    NotebookStore.io.execute { store.setCoverColor(info.id, c); runOnUiThread { refresh() } }
-                    dialog?.dismiss()
-                }
-            })
-        }
-        dialog = MaterialAlertDialogBuilder(this)
-            .setTitle("Cor da capa")
-            .setView(android.widget.HorizontalScrollView(this).apply { addView(colors) })
-            .setNegativeButton("Cancelar", null)
-            .show()
     }
 
     private fun confirmDelete(info: NotebookInfo) {
@@ -419,16 +618,20 @@ class LibraryActivity : AppCompatActivity() {
 
     private inner class Holder(v: View) : RecyclerView.ViewHolder(v) {
         val cover: View = v.findViewById(R.id.cover)
-        val thumb: ImageView = v.findViewById(R.id.thumb)
         val name: TextView = v.findViewById(R.id.name)
         val info: TextView = v.findViewById(R.id.info)
+        val coverTitle: TextView? = v.findViewById(R.id.coverTitle)
+        val folderIcon: ImageView? = v.findViewById(R.id.folderIcon)
     }
 
     private inner class NotebookAdapter : RecyclerView.Adapter<Holder>() {
-        override fun getItemCount() = items.size
+        override fun getItemCount() = entries.size
+
+        override fun getItemViewType(position: Int) = if (entries[position] is Entry.Folder) 1 else 0
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
-            val v = LayoutInflater.from(parent.context).inflate(R.layout.item_notebook, parent, false)
+            val layout = if (viewType == 1) R.layout.item_folder else R.layout.item_notebook
+            val v = LayoutInflater.from(parent.context).inflate(layout, parent, false)
             // Capa com proporção de folha A4
             val spans = (listView.layoutManager as GridLayoutManager).spanCount
             val listW = if (parent.width > 0) parent.width else resources.displayMetrics.widthPixels
@@ -438,22 +641,25 @@ class LibraryActivity : AppCompatActivity() {
         }
 
         override fun onBindViewHolder(h: Holder, position: Int) {
-            val item = items[position]
-            h.cover.backgroundTintList = ColorStateList.valueOf(item.coverColor)
-            h.name.text = item.title
-            val ago = DateUtils.getRelativeTimeSpanString(item.modified, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
-            h.info.text = "${item.pageCount} pág. · $ago"
-            h.thumb.setImageDrawable(null)
-            h.thumb.tag = item.id
-            if (item.thumbnail.exists()) {
-                val file = item.thumbnail
-                NotebookStore.io.execute {
-                    val bmp = runCatching { BitmapFactory.decodeFile(file.path) }.getOrNull()
-                    runOnUiThread { if (h.thumb.tag == item.id && bmp != null) h.thumb.setImageBitmap(bmp) }
+            when (val e = entries[position]) {
+                is Entry.Folder -> {
+                    h.folderIcon?.imageTintList = ColorStateList.valueOf(e.folder.color)
+                    h.name.text = e.folder.name
+                    h.info.text = if (e.count == 1) "1 item" else "${e.count} itens"
+                    h.itemView.setOnClickListener { openFolder(e.folder.id) }
+                    h.itemView.setOnLongClickListener { showFolderOptions(h.itemView, e.folder); true }
+                }
+                is Entry.Book -> {
+                    val item = e.info
+                    h.cover.backgroundTintList = ColorStateList.valueOf(item.coverColor)
+                    h.coverTitle?.text = item.title
+                    h.name.text = item.title
+                    val ago = DateUtils.getRelativeTimeSpanString(item.modified, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
+                    h.info.text = "${item.pageCount} pág. · $ago"
+                    h.itemView.setOnClickListener { EditorActivity.open(this@LibraryActivity, item.id) }
+                    h.itemView.setOnLongClickListener { showOptions(h.itemView, item); true }
                 }
             }
-            h.itemView.setOnClickListener { EditorActivity.open(this@LibraryActivity, item.id) }
-            h.itemView.setOnLongClickListener { showOptions(h.itemView, item); true }
         }
     }
 }

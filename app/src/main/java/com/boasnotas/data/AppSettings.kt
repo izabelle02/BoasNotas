@@ -35,6 +35,24 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean("tapGestures", true)
         set(v) = prefs.edit().putBoolean("tapGestures", v).apply()
 
+    /** Páginas lado a lado (rolando para o lado) em vez de uma embaixo da outra. */
+    var horizontalPages: Boolean
+        get() = prefs.getBoolean("horizontalPages", false)
+        set(v) = prefs.edit().putBoolean("horizontalPages", v).apply()
+
+    /** A borracha só apaga o que foi feito com o marca-texto. */
+    var eraseHighlighterOnly: Boolean
+        get() = prefs.getBoolean("eraseHighlighterOnly", false)
+        set(v) = prefs.edit().putBoolean("eraseHighlighterOnly", v).apply()
+
+    /** Cadernos abertos em abas (ids separados por vírgula). */
+    var openTabs: List<String>
+        get() = (prefs.getString("openTabs", "") ?: "").split(',').filter { it.isNotBlank() }
+        set(v) = prefs.edit().putString("openTabs", v.joinToString(",")).apply()
+
+    fun getFloat(key: String, def: Float) = prefs.getFloat(key, def)
+    fun putFloat(key: String, v: Float) = prefs.edit().putFloat(key, v).apply()
+
     /** Segurar a caneta parada no fim do traço transforma o rabisco em forma perfeita. */
     var holdForShape: Boolean
         get() = prefs.getBoolean("holdForShape", true)
