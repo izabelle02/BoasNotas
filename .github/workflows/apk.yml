@@ -4,6 +4,7 @@ name: Gerar APK
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**"]
   workflow_dispatch:
 
 permissions:
